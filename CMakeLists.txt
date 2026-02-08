@@ -1,33 +1,28 @@
 cmake_minimum_required(VERSION 3.16)
-project(synapse VERSION 0.1.0 LANGUAGES C CXX)
+project(synapse VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# Path to the waveformViewer project (contains the ink library)
-set(INK_PROJECT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../waveformViewer")
+# ============================================================================
+# Ink library (fetched from GitHub)
+# ============================================================================
+include(FetchContent)
 
-# ============================================================================
-# Ink library (from waveformViewer)
-# ============================================================================
-set(INK_CORE_SOURCES
-    ${INK_PROJECT_DIR}/src/ink/canvas.cpp
-    ${INK_PROJECT_DIR}/src/ink/device_visitor.cpp
-    ${INK_PROJECT_DIR}/src/ink/draw_pass.cpp
-    ${INK_PROJECT_DIR}/src/ink/glyph_cache.cpp
-    ${INK_PROJECT_DIR}/src/ink/gpu_device.cpp
-    ${INK_PROJECT_DIR}/src/ink/pixmap.cpp
-    ${INK_PROJECT_DIR}/src/ink/raster_device.cpp
-    ${INK_PROJECT_DIR}/src/ink/recording.cpp
-    ${INK_PROJECT_DIR}/src/ink/surface.cpp
-    ${INK_PROJECT_DIR}/src/ink/surface_raster.cpp
-    ${INK_PROJECT_DIR}/src/ink/surface_recording.cpp
+FetchContent_Declare(
+    ink
+    GIT_REPOSITORY https://github.com/leoriczhao/ink.git
+    GIT_TAG        main
 )
 
-add_library(ink STATIC ${INK_CORE_SOURCES})
-target_include_directories(ink PUBLIC ${INK_PROJECT_DIR}/include)
-target_compile_definitions(ink PUBLIC INK_HAS_GL=0)
+# Enable GL backend by default
+set(INK_ENABLE_GL ON CACHE BOOL "" FORCE)
+set(INK_ENABLE_VULKAN OFF CACHE BOOL "" FORCE)
+set(INK_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(INK_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+
+FetchContent_MakeAvailable(ink)
 
 # ============================================================================
 # Synapse - Node Editor library
@@ -41,11 +36,27 @@ target_include_directories(synapse PUBLIC include)
 target_link_libraries(synapse PUBLIC ink)
 
 # ============================================================================
-# Example application
+# Example application (requires X11 + OpenGL)
 # ============================================================================
-find_package(X11)
-add_executable(synapse_example examples/node_editor_example.cpp)
-target_link_libraries(synapse_example PRIVATE synapse)
-if(X11_FOUND)
-    target_link_libraries(synapse_example PRIVATE xcb X11)
+find_package(X11 QUIET)
+find_package(OpenGL QUIET)
+find_package(GLEW QUIET)
+
+if(X11_FOUND AND OpenGL_FOUND AND GLEW_FOUND)
+    add_executable(synapse_example examples/node_editor_example.cpp)
+    target_link_libraries(synapse_example PRIVATE
+        synapse
+        OpenGL::GL
+        GLEW::GLEW
+        X11
+        xcb
+    )
+    message(STATUS "synapse: Building GL example (X11 + OpenGL + GLEW found)")
+elseif(X11_FOUND)
+    # Fallback: CPU-only example with XCB
+    add_executable(synapse_example examples/node_editor_example_cpu.cpp)
+    target_link_libraries(synapse_example PRIVATE synapse xcb xcb-shm X11)
+    message(STATUS "synapse: Building CPU example (OpenGL/GLEW not found)")
+else()
+    message(STATUS "synapse: Skipping example (X11 not found)")
 endif()

@@ -27,29 +27,27 @@ NodeEditor::~NodeEditor() = default;
 
 void NodeEditor::setGlyphCache(ink::GlyphCache* cache) {
     glyphCache_ = cache;
-    if (surface_) {
-        surface_->setGlyphCache(cache);
-    }
-    markDirty();
+    // Propagate to all existing surfaces
+    if (compositeSurface_) compositeSurface_->setGlyphCache(cache);
+    if (gridSurface_)      gridSurface_->setGlyphCache(cache);
+    if (contentSurface_)   contentSurface_->setGlyphCache(cache);
+    if (overlaySurface_)   overlaySurface_->setGlyphCache(cache);
+    invalidateAll();
 }
 
 void NodeEditor::resize(i32 w, i32 h) {
     if (vpW_ == w && vpH_ == h) return;
     vpW_ = w;
     vpH_ = h;
-    if (surface_) {
-        surface_->resize(w, h);
-    }
-    markDirty();
-}
-
-void NodeEditor::setSurface(std::unique_ptr<ink::Surface> surface) {
-    surface_ = std::move(surface);
-    externalSurface_ = (surface_ != nullptr);
-    if (surface_ && glyphCache_) {
-        surface_->setGlyphCache(glyphCache_);
-    }
-    markDirty();
+    // Destroy all surfaces so they get recreated at new size
+    compositeSurface_.reset();
+    gridSurface_.reset();
+    contentSurface_.reset();
+    overlaySurface_.reset();
+    gridSnap_.reset();
+    contentSnap_.reset();
+    overlaySnap_.reset();
+    invalidateAll();
 }
 
 // ============================================================================
@@ -68,7 +66,7 @@ NodeId NodeEditor::addNode(const std::string& title, f32 x, f32 y, Color titleCo
     nodeMap_.emplace(id, std::move(node));
     zOrder_.push_back(id);
     rebuildDrawOrder();
-    markDirty();
+    invalidateContent();
     return id;
 }
 
@@ -93,7 +91,7 @@ PinId NodeEditor::addPin(NodeId nodeId, const std::string& name,
     }
     layoutNode(it->second);
     rebuildDrawOrder();
-    markDirty();
+    invalidateContent();
     return id;
 }
 
@@ -116,7 +114,7 @@ LinkId NodeEditor::addLink(PinId from, PinId to) {
     link.from = from;
     link.to = to;
     links_.push_back(link);
-    markDirty();
+    invalidateContent();
     return id;
 }
 
@@ -124,12 +122,10 @@ void NodeEditor::removeNode(NodeId id) {
     auto it = nodeMap_.find(id);
     if (it == nodeMap_.end()) return;
 
-    // Collect all pin IDs belonging to this node
     std::vector<PinId> deadPins;
     for (auto pid : it->second.inputs)  deadPins.push_back(pid);
     for (auto pid : it->second.outputs) deadPins.push_back(pid);
 
-    // Remove links referencing any of those pins
     links_.erase(
         std::remove_if(links_.begin(), links_.end(),
             [&](const Link& l) {
@@ -140,18 +136,16 @@ void NodeEditor::removeNode(NodeId id) {
             }),
         links_.end());
 
-    // Remove pins from map
     for (auto pid : deadPins) {
         pinMap_.erase(pid);
     }
 
-    // Remove node
     nodeMap_.erase(it);
     zOrder_.erase(std::remove(zOrder_.begin(), zOrder_.end(), id), zOrder_.end());
 
     if (selectedNode_ == id) selectedNode_ = kInvalidNode;
     rebuildDrawOrder();
-    markDirty();
+    invalidateContent();
 }
 
 void NodeEditor::removeLink(LinkId id) {
@@ -159,7 +153,7 @@ void NodeEditor::removeLink(LinkId id) {
         std::remove_if(links_.begin(), links_.end(),
             [id](const Link& l) { return l.id == id; }),
         links_.end());
-    markDirty();
+    invalidateContent();
 }
 
 // ============================================================================
@@ -240,7 +234,6 @@ Point NodeEditor::pinWorldPos(PinId pinId) const {
     if (nit == nodeMap_.end()) return {0, 0};
     auto& node = nit->second;
 
-    // Find the index of this pin among same-kind siblings
     i32 idx = 0;
     const auto& list = (pin.kind == PinKind::Input) ? node.inputs : node.outputs;
     for (auto pid : list) {
@@ -262,7 +255,6 @@ Point NodeEditor::pinWorldPos(PinId pinId) const {
 // ============================================================================
 
 NodeId NodeEditor::hitTestNode(f32 wx, f32 wy) const {
-    // Test in reverse draw order (top-most first)
     for (i32 i = static_cast<i32>(zOrder_.size()) - 1; i >= 0; i--) {
         auto it = nodeMap_.find(zOrder_[i]);
         if (it == nodeMap_.end()) continue;
@@ -296,13 +288,12 @@ void NodeEditor::mouseDown(i32 x, i32 y, i32 button) {
     Point world = screenToWorld(static_cast<f32>(x), static_cast<f32>(y));
 
     if (button == 1) {
-        // Left click: pin -> node -> background
         PinId pin = hitTestPin(world.x, world.y);
         if (pin != kInvalidPin) {
             drag_ = Drag::Link;
             dragPin_ = pin;
             dragEnd_ = world;
-            markDirty();
+            invalidateOverlay();
             return;
         }
 
@@ -319,13 +310,12 @@ void NodeEditor::mouseDown(i32 x, i32 y, i32 button) {
             }
             selectedNode_ = nid;
             bringToFront(nid);
-            markDirty();
+            invalidateContent();
             return;
         }
 
-        // Background click: deselect
         selectedNode_ = kInvalidNode;
-        markDirty();
+        invalidateContent();
     }
 
     if (button == 2) {
@@ -350,18 +340,19 @@ void NodeEditor::mouseMove(i32 x, i32 y) {
                 it->second.y = dragNodeOrigY_ + dy;
                 rebuildDrawOrder();
             }
-            markDirty();
+            invalidateContent();
             break;
         }
         case Drag::Pan: {
             viewX_ = dragViewOrigX_ + (static_cast<f32>(x) - dragStartX_);
             viewY_ = dragViewOrigY_ + (static_cast<f32>(y) - dragStartY_);
-            markDirty();
+            // Pan changes everything visible
+            invalidateAll();
             break;
         }
         case Drag::Link: {
             dragEnd_ = world;
-            markDirty();
+            invalidateOverlay();
             break;
         }
         default:
@@ -385,12 +376,14 @@ void NodeEditor::mouseUp(i32 x, i32 y, i32 button) {
                 }
             }
         }
-        markDirty();
+        invalidateOverlay();
     }
 
     drag_ = Drag::None;
     dragNodeId_ = kInvalidNode;
     dragPin_ = kInvalidPin;
+    // Clear overlay when drag ends
+    invalidateOverlay();
 }
 
 void NodeEditor::mouseWheel(i32 x, i32 y, i32 delta) {
@@ -403,74 +396,158 @@ void NodeEditor::mouseWheel(i32 x, i32 y, i32 delta) {
     viewX_ = mx - (mx - viewX_) * (newZoom / zoom_);
     viewY_ = my - (my - viewY_) * (newZoom / zoom_);
     zoom_ = newZoom;
-    markDirty();
+    invalidateAll();
 }
 
 void NodeEditor::keyPress(i32 keycode) {
-    // Delete selected node (Delete key = keycode 119 on X11)
     if (keycode == 119 && selectedNode_ != kInvalidNode) {
         removeNode(selectedNode_);
     }
-
-    // Reset view (Home key = keycode 110 on X11)
     if (keycode == 110) {
         viewX_ = static_cast<f32>(vpW_) / 2.0f;
         viewY_ = static_cast<f32>(vpH_) / 2.0f;
         zoom_ = 1.0f;
-        markDirty();
+        invalidateAll();
     }
 }
 
 // ============================================================================
-// Rendering
+// Surface Management
 // ============================================================================
 
-void NodeEditor::ensureSurface() {
-    if (externalSurface_) return;  // host manages the surface
-    if (!surface_ || vpW_ <= 0 || vpH_ <= 0) {
-        surface_ = ink::Surface::MakeRaster(vpW_, vpH_);
-        if (surface_ && glyphCache_) {
-            surface_->setGlyphCache(glyphCache_);
-        }
+void NodeEditor::ensureSurfaces() {
+    if (vpW_ <= 0 || vpH_ <= 0) return;
+
+    auto attachGlyphs = [this](ink::Surface* s) {
+        if (s && glyphCache_) s->setGlyphCache(glyphCache_);
+    };
+
+    if (!compositeSurface_) {
+        compositeSurface_ = ink::Surface::MakeAuto(vpW_, vpH_);
+        attachGlyphs(compositeSurface_.get());
+    }
+    if (!gridSurface_) {
+        // Grid is static -- CPU raster, rendered once and cached
+        gridSurface_ = ink::Surface::MakeRaster(vpW_, vpH_);
+        attachGlyphs(gridSurface_.get());
+        dirtyGrid_ = true;
+    }
+    if (!contentSurface_) {
+        contentSurface_ = ink::Surface::MakeAuto(vpW_, vpH_);
+        attachGlyphs(contentSurface_.get());
+        dirtyContent_ = true;
+    }
+    if (!overlaySurface_) {
+        overlaySurface_ = ink::Surface::MakeAuto(vpW_, vpH_);
+        attachGlyphs(overlaySurface_.get());
+        dirtyOverlay_ = true;
     }
 }
+
+bool NodeEditor::rendersToScreen() const {
+    return compositeSurface_ && compositeSurface_->isGPU();
+}
+
+ink::PixelData NodeEditor::getPixels() const {
+    if (!compositeSurface_) return {};
+    return compositeSurface_->getPixelData();
+}
+
+// ============================================================================
+// Layered Rendering
+// ============================================================================
 
 void NodeEditor::paint() {
     if (vpW_ <= 0 || vpH_ <= 0) return;
-    ensureSurface();
-    if (!surface_) return;
+    ensureSurfaces();
+    if (!compositeSurface_) return;
 
-    auto* c = surface_->canvas();
-    surface_->beginFrame();
+    // 1. Render dirty layers
+    if (dirtyGrid_)    paintGrid();
+    if (dirtyContent_) paintContent();
+    if (dirtyOverlay_) paintOverlay();
+
+    // 2. Composite all layers
+    composite();
+
+    dirtyComposite_ = false;
+}
+
+void NodeEditor::paintGrid() {
+    if (!gridSurface_) return;
+    auto* c = gridSurface_->canvas();
+    gridSurface_->beginFrame();
 
     // Background
-    c->fillRect({0, 0, static_cast<f32>(vpW_), static_cast<f32>(vpH_)},
-                {28, 28, 28, 255});
+    f32 fw = static_cast<f32>(vpW_);
+    f32 fh = static_cast<f32>(vpH_);
+    c->fillRect({0, 0, fw, fh}, {28, 28, 28, 255});
 
-    // Grid
+    // Grid lines
     drawGrid(c);
+
+    gridSurface_->endFrame();
+    gridSurface_->flush();
+    gridSnap_ = gridSurface_->makeSnapshot();
+    dirtyGrid_ = false;
+}
+
+void NodeEditor::paintContent() {
+    if (!contentSurface_) return;
+    auto* c = contentSurface_->canvas();
+    contentSurface_->beginFrame();
+
+    // Transparent background (content composites on top of grid)
+    f32 fw = static_cast<f32>(vpW_);
+    f32 fh = static_cast<f32>(vpH_);
+    c->fillRect({0, 0, fw, fh}, {0, 0, 0, 0});
 
     // Links
     drawLinks(c);
-
-    // Drag link preview
-    if (drag_ == Drag::Link) {
-        drawDragLink(c);
-    }
 
     // Nodes (in draw order)
     for (auto& node : drawOrder_) {
         drawNode(c, node, node.id == selectedNode_);
     }
 
-    surface_->endFrame();
-    surface_->flush();
-    dirty_ = false;
+    contentSurface_->endFrame();
+    contentSurface_->flush();
+    contentSnap_ = contentSurface_->makeSnapshot();
+    dirtyContent_ = false;
 }
 
-ink::PixelData NodeEditor::getPixels() const {
-    if (!surface_) return {};
-    return surface_->getPixelData();
+void NodeEditor::paintOverlay() {
+    if (!overlaySurface_) return;
+    auto* c = overlaySurface_->canvas();
+    overlaySurface_->beginFrame();
+
+    // Transparent background
+    f32 fw = static_cast<f32>(vpW_);
+    f32 fh = static_cast<f32>(vpH_);
+    c->fillRect({0, 0, fw, fh}, {0, 0, 0, 0});
+
+    // Drag link preview
+    if (drag_ == Drag::Link) {
+        drawDragLink(c);
+    }
+
+    overlaySurface_->endFrame();
+    overlaySurface_->flush();
+    overlaySnap_ = overlaySurface_->makeSnapshot();
+    dirtyOverlay_ = false;
+}
+
+void NodeEditor::composite() {
+    auto* c = compositeSurface_->canvas();
+    compositeSurface_->beginFrame();
+
+    // Stack layers bottom-to-top via drawImage
+    if (gridSnap_)    c->drawImage(gridSnap_, 0, 0);
+    if (contentSnap_) c->drawImage(contentSnap_, 0, 0);
+    if (overlaySnap_) c->drawImage(overlaySnap_, 0, 0);
+
+    compositeSurface_->endFrame();
+    compositeSurface_->flush();
 }
 
 // ============================================================================
@@ -492,7 +569,6 @@ void NodeEditor::drawGrid(ink::Canvas* c) {
     f32 fw = static_cast<f32>(vpW_);
     f32 fh = static_cast<f32>(vpH_);
 
-    // Vertical lines
     for (f32 x = startX; x < fw; x += gridSize) {
         f32 worldX = (x - viewX_) / zoom_;
         f32 gi = worldX / kGridSize;
@@ -501,7 +577,6 @@ void NodeEditor::drawGrid(ink::Canvas* c) {
         c->drawLine({x, 0}, {x, fh}, major ? gridMajor : gridMinor, 1.0f);
     }
 
-    // Horizontal lines
     for (f32 y = startY; y < fh; y += gridSize) {
         f32 worldY = (y - viewY_) / zoom_;
         f32 gi = worldY / kGridSize;
@@ -541,7 +616,6 @@ void NodeEditor::drawDragLink(ink::Canvas* c) {
     Color color = pinColor(pin->type);
     color.a = 160;
 
-    // If dragging from input, swap so bezier curves correctly
     if (pin->kind == PinKind::Input) {
         std::swap(fromScr, toScr);
     }
@@ -584,35 +658,27 @@ void NodeEditor::drawNode(ink::Canvas* c, const Node& node, bool selected) {
     f32 h = node.h * zoom_;
     f32 titleH = kTitleBarH * zoom_;
 
-    // Selection glow
     if (selected) {
         Color glow = {255, 176, 50, 60};
         f32 g = 4.0f * zoom_;
         c->fillRect({tl.x - g, tl.y - g, w + g * 2, h + g * 2}, glow);
     }
 
-    // Node body
     c->fillRect({tl.x, tl.y, w, h}, node.color);
-
-    // Title bar
     c->fillRect({tl.x, tl.y, w, titleH}, node.titleColor);
 
-    // Title text
     if (glyphCache_) {
         f32 textX = tl.x + 8.0f * zoom_;
         f32 textY = tl.y + 5.0f * zoom_;
         c->drawText({textX, textY}, node.title, {230, 230, 230, 255});
     }
 
-    // Border
     Color border = selected ? Color{255, 176, 50, 255} : Color{75, 75, 75, 255};
     c->strokeRect({tl.x, tl.y, w, h}, border, 1.5f);
 
-    // Title separator
     c->drawLine({tl.x, tl.y + titleH}, {tl.x + w, tl.y + titleH},
                 {75, 75, 75, 255}, 1.0f);
 
-    // Input pins
     for (auto pid : node.inputs) {
         auto* pin = findPin(pid);
         if (!pin) continue;
@@ -628,7 +694,6 @@ void NodeEditor::drawNode(ink::Canvas* c, const Node& node, bool selected) {
         }
     }
 
-    // Output pins
     for (auto pid : node.outputs) {
         auto* pin = findPin(pid);
         if (!pin) continue;

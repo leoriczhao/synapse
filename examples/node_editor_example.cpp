@@ -8,7 +8,6 @@
 
 #if INK_HAS_GL
 
-#include <ink/gpu/gl_backend.hpp>
 #include <GL/glew.h>
 #include <GL/glx.h>
 #include <X11/Xlib.h>
@@ -185,18 +184,16 @@ int main() {
         }
     }
 
-    // --- Create GPU surface rendering to default framebuffer ---
-    auto glBackend = ink::GLBackend::MakeDefault(winW, winH);
-    auto gpuSurface = ink::Surface::MakeGpu(std::move(glBackend), winW, winH);
-
     // --- Create node editor ---
+    // Component auto-detects GL context and creates GPU surface internally.
+    // No need to manually create GLBackend or Surface.
     NodeEditor editor;
     editor.setGlyphCache(&glyphCache);
-    editor.setSurface(std::move(gpuSurface));
     editor.resize(winW, winH);
     setupDemoNodes(editor);
 
-    printf("\nSynapse - Node Editor (OpenGL)\n");
+    printf("\nSynapse - Node Editor (backend: %s)\n",
+           editor.rendersToScreen() ? "GPU (OpenGL)" : "CPU (software)");
     printf("==============================\n");
     printf("  Left-click + drag:   Move nodes\n");
     printf("  Left-click on pin:   Create connection\n");
@@ -281,7 +278,9 @@ int main() {
         if (editor.needsRepaint()) {
             editor.paint();
             editor.clearRepaintFlag();
-            glXSwapBuffers(dpy, win);
+            if (editor.rendersToScreen()) {
+                glXSwapBuffers(dpy, win);
+            }
         } else {
             // No work to do - wait for next event to avoid busy-spinning
             XEvent ev;

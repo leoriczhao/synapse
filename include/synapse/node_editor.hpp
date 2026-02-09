@@ -2,10 +2,15 @@
 
 // Synapse - A visual node editor built on ink
 //
-// Architecture:
-//   - Stable ID-based data model (no fragile array indices)
-//   - Rendering via ink::Surface with Canvas API
-//   - Platform-agnostic: accepts events, produces pixels
+// Layered rendering architecture:
+//
+//   composite surface (MakeAuto → GPU or CPU)
+//     ├── drawImage(gridSnap)       -- grid layer (MakeRaster, CPU cached)
+//     ├── drawImage(contentSnap)    -- nodes + links (MakeAuto, GPU)
+//     └── drawImage(overlaySnap)    -- drag preview (MakeAuto, GPU)
+//
+// Each layer has its own dirty flag. Only dirty layers re-render.
+// Layers are composited via makeSnapshot() + drawImage() each frame.
 
 #include <ink/ink.hpp>
 #include <memory>
@@ -93,11 +98,6 @@ public:
     void setGlyphCache(ink::GlyphCache* cache);
     void resize(ink::i32 w, ink::i32 h);
 
-    /// Attach an externally-created surface (e.g. GPU surface).
-    /// The NodeEditor will use this instead of creating its own raster surface.
-    /// Ownership is transferred. Pass nullptr to revert to auto-created raster.
-    void setSurface(std::unique_ptr<ink::Surface> surface);
-
     // --- Data manipulation (returns stable IDs) ---
     NodeId addNode(const std::string& title, ink::f32 x, ink::f32 y,
                    ink::Color titleColor = {90, 45, 45, 255});
@@ -115,6 +115,12 @@ public:
 
     // --- Rendering ---
     void paint();
+
+    /// Returns true if the composite surface renders directly to the screen.
+    /// When true, host should call glXSwapBuffers after paint().
+    /// When false, host should call getPixels() and blit manually.
+    bool rendersToScreen() const;
+
     ink::PixelData getPixels() const;
 
     // --- Events ---
@@ -125,8 +131,8 @@ public:
     void keyPress(ink::i32 keycode);
 
     // --- Repaint tracking ---
-    bool needsRepaint() const { return dirty_; }
-    void clearRepaintFlag()   { dirty_ = false; }
+    bool needsRepaint() const { return dirtyComposite_; }
+    void clearRepaintFlag()   { dirtyComposite_ = false; }
 
     // --- Read-only access ---
     const std::vector<Node>& nodes() const { return drawOrder_; }
@@ -172,11 +178,32 @@ private:
     // Selection
     NodeId selectedNode_ = kInvalidNode;
 
-    // Rendering
-    ink::GlyphCache*                glyphCache_ = nullptr;
-    std::unique_ptr<ink::Surface>   surface_;
-    bool externalSurface_ = false;   // true if surface was set via setSurface()
-    bool dirty_ = true;
+    // ---- Layered rendering ----
+    ink::GlyphCache* glyphCache_ = nullptr;
+
+    // Composite surface: final output (MakeAuto → GPU default FBO or CPU)
+    std::unique_ptr<ink::Surface> compositeSurface_;
+
+    // Layer surfaces (each renders independently, composited via drawImage)
+    std::unique_ptr<ink::Surface> gridSurface_;      // MakeRaster (CPU, cached)
+    std::unique_ptr<ink::Surface> contentSurface_;   // MakeAuto (GPU or CPU)
+    std::unique_ptr<ink::Surface> overlaySurface_;   // MakeAuto (GPU or CPU)
+
+    // Cached snapshots for compositing
+    std::shared_ptr<ink::Image> gridSnap_;
+    std::shared_ptr<ink::Image> contentSnap_;
+    std::shared_ptr<ink::Image> overlaySnap_;
+
+    // Per-layer dirty flags
+    bool dirtyGrid_      = true;   // pan/zoom changed
+    bool dirtyContent_   = true;   // nodes/links/selection changed
+    bool dirtyOverlay_   = true;   // drag state changed
+    bool dirtyComposite_ = true;   // any layer changed → need recomposite
+
+    void invalidateGrid()    { dirtyGrid_ = true; dirtyComposite_ = true; }
+    void invalidateContent() { dirtyContent_ = true; dirtyComposite_ = true; }
+    void invalidateOverlay() { dirtyOverlay_ = true; dirtyComposite_ = true; }
+    void invalidateAll()     { dirtyGrid_ = dirtyContent_ = dirtyOverlay_ = dirtyComposite_ = true; }
 
     // Layout constants
     static constexpr ink::f32 kPinRadius   = 5.5f;
@@ -199,15 +226,23 @@ private:
     NodeId hitTestNode(ink::f32 wx, ink::f32 wy) const;
     PinId  hitTestPin(ink::f32 wx, ink::f32 wy) const;
 
-    // Drawing
-    void ensureSurface();
+    // Surface management
+    void ensureSurfaces();
+
+    // Layer rendering
+    void paintGrid();
+    void paintContent();
+    void paintOverlay();
+    void composite();
+
+    // Drawing primitives (used by layer paint methods)
     void drawGrid(ink::Canvas* c);
     void drawLinks(ink::Canvas* c);
-    void drawDragLink(ink::Canvas* c);
     void drawNode(ink::Canvas* c, const Node& node, bool selected);
     void drawPin(ink::Canvas* c, ink::Point pos, PinType type, bool connected);
     void drawBezier(ink::Canvas* c, ink::Point p0, ink::Point p3,
                     ink::Color color, ink::f32 width);
+    void drawDragLink(ink::Canvas* c);
 
     // Helpers
     ink::Color pinColor(PinType type) const;
@@ -215,7 +250,6 @@ private:
     ink::Color lighten(ink::Color c, ink::f32 factor) const;
     bool isPinConnected(PinId pin) const;
     void bringToFront(NodeId id);
-    void markDirty() { dirty_ = true; }
 };
 
 } // namespace synapse
